@@ -1,0 +1,6 @@
+Header Exchange - Svaki radnik treba primiti zadatak namenjen za njega, njegov red ce se vezati za razmenu samo ako je u razmeni poslata poruka za radnike
+
+Fanout Exchange - Svaki radnik salje svim radnicima i menadzeru resenje zadatka, preko toga menadzer zna da njemu moze da da novi zadatak ili da na njega prebaci zadatak koji neki radnik nije izvrsio
+
+MessageAck - Menadzer potvrdjuje da je dobio resenja, radnici da su primili zadatke
+MessageNack - Nevazeci json dumpovi

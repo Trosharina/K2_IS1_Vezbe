@@ -1,7 +1,7 @@
 POINT TO POINT - Svaka pošiljka koju dobavljač šalje može da ide samo jednom prodavcu (Samim tim,
     svaka pošiljka ide u jedan red)
 
-Subscribe And Publish - Dobavljač šalje porudžbine na server, bira random artikl i nasumičnu
+Fanout Exchange - Dobavljač šalje porudžbine na server, bira random artikl i nasumičnu
     količinu, i šalje na red QUEUE, odakle prodavci uzimaju potrebni artikl iz istog reda
 
 MessageAck - Dobavljač šalje potvrdu prodavcu da je primio zahtev hitne porudžbine i da ju je poslao
