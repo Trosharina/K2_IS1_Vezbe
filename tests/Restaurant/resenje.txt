@@ -1,2 +1,107 @@
-DIRECT EXCHANGE - kao što u kstu dođe konobar i pitate te šta se pije, pa ode do šankera i kaže mu da napravi, isto tako i ovde konobar ide od stola do stola i uzima porudžbine
-
+1. EXCHANGE-I
+-------------
+ 
+| Exchange   | Tip              | Ko šalje            | Zašto baš taj tip                                         |
+|------------|------------------|---------------------|-----------------------------------------------------------|
+| kitchen    | direct, durable  | konobar (server.py) | Jelo treba da stigne SAMO na svoju stanicu. Stanica je    |
+|            |                  |                     | jedna od fiksnih vrednosti (GRILL, SALADS, DESERTS), pa   |
+|            |                  |                     | je dovoljno tačno poređenje routing key-a.                |
+| '' (podr.) | default          | kuvar (cook.py)     | Gotovo jelo ide direktno u red iz reply_to (privatni red  |
+|            |                  |                     | konobara).                                                |
+ 
+Zašto direct, a ne nešto drugo:
+- fanout bi poslao svako jelo na sve stanice;
+- topic nije potreban jer nema hijerarhije ni džokera, samo tačno ime stanice;
+- headers je nepotreban jer se rutira po jednom atributu.
+ 
+ 
+2. REDOVI
+---------
+ 
+| Red              | Deklaracija                            | Vezivanje na "kitchen" | Ko čita          | Varijanta reda          |
+|------------------|----------------------------------------|------------------------|------------------|-------------------------|
+| station-GRILL    | durable=True, x-max-priority=9         | routing_key='GRILL'    | kuvari roštilja  | zajednički imenovani    |
+| station-SALADS   | durable=True, x-max-priority=9         | routing_key='SALADS'   | kuvari salata    | zajednički imenovani    |
+| station-DESERTS  | durable=True, x-max-priority=9         | routing_key='DESERTS'  | kuvari deserata  | zajednički imenovani    |
+| (bez imena)      | queue='', exclusive=True               | (nema, podr. exch.)    | jedan konobar    | privatni red za odgovor |
+ 
+Redove stanica deklarišu i konobar i kuvar (oba pozivaju connect()), pa postoje čim se pokrene bilo
+koji od njih.
+ 
+ 
+3. PORUKE
+---------
+ 
+| Poruka    | Sadržaj (Pydantic)       | Svojstva                                                            |
+|-----------|--------------------------|---------------------------------------------------------------------|
+| Entry     | table, meal              | routing_key = stanica jela (iz MENU), delivery_mode=2 (trajna),     |
+|           |                          | content_type='application/json', reply_to = red konobara,          |
+|           |                          | correlation_id = '<konobar>-<broj porudžbine>',                     |
+|           |                          | priority = 9 za VIP stolove (1 i 2), inače 0                        |
+| PrepMeal  | table, meal, cook        | correlation_id = isti kao u Entry (oznaka porudžbine)               |
+ 
+Jedna porudžbina sa više jela šalje VIŠE poruka Entry (po jedno jelo), ali sve imaju isti
+correlation_id. Tako konobar zna kojoj porudžbini pripada svako gotovo jelo i kada su stigla sva.
+ 
+ 
+4. OBRASCI KOMUNIKACIJE
+-----------------------
+ 
+- Rutiranje preko direct exchange-a: konobar -> kitchen -> red stanice.
+- Tačka-tačka unutar reda stanice: više kuvara čita iz istog reda, svako jelo preuzima tačno jedan.
+- Zahtev/odgovor: Entry nosi reply_to + correlation_id, kuvar odgovara sa PrepMeal u reply_to red.
+ 
+ 
+5. PRIMANJE I POTVRDE
+---------------------
+ 
+| Program    | Primanje                                         | Potvrda                                       |
+|------------|--------------------------------------------------|-----------------------------------------------|
+| cook.py    | asinhrono (basic_consume + start_consuming),     | ručni ack TEK POSLE pripreme i slanja PrepMeal|
+|            | basic_qos(prefetch_count=1)                      | nack(requeue=False) za nevalidnu poruku       |
+| server.py  | asinhrono na svom reply redu (auto_ack=True);    | auto_ack (privremeni red, nema šta da se      |
+|            | nove porudžbine preko conn.call_later(8-12 s)    | sačuva)                                       |
+ 
+ 
+6. KAKO SE DOLAZI DO ZAKLJUČKA (rečenica iz teksta -> odluka)
+------------------------------------------------------------
+ 
+- "Svako jelo ... šalje kao posebnu poruku" + "ta poruka stiže samo na stanicu na kojoj se jelo
+  priprema"
+  -> rutiranje po jednoj od fiksnih vrednosti -> DIRECT exchange, routing key = stanica.
+ 
+- "unutar koje se nalazi objekat sa brojem stola i nazivom jela"
+  -> Pydantic model Entry(table, meal), poslat kao JSON.
+ 
+- "Na jednoj stanici može raditi više kuvara, a svako jelo priprema tačno jedan od njih"
+  -> jedan ZAJEDNIČKI red po stanici (tačka-tačka unutar stanice).
+ 
+- "Kuvar priprema jedno po jedno jelo"
+  -> basic_qos(prefetch_count=1).
+ 
+- "Jela poručena dok na stanici nema nijednog kuvara čekaju"
+  -> red stanice je IMENOVAN i durable, a poruke trajne (delivery_mode=2).
+ 
+- "jelo čija je priprema započeta ne sme da se izgubi ako se kuvar ugasi"
+  -> ručna potvrda (auto_ack=False); basic_ack tek kada je jelo gotovo i poslato konobaru.
+  Ako kuvar pukne pre toga, poruka se vraća u red i preuzima je drugi kuvar.
+ 
+- "kuvar ga šalje upravo onom konobaru koji ga je poručio, iako kuvari unapred ne znaju koji
+  konobari postoje"
+  -> ZAHTEV/ODGOVOR: svaki konobar ima privatni exclusive red i šalje ga u reply_to; kuvar
+  odgovara na properties.reply_to preko podrazumevanog exchange-a.
+ 
+- "kada stignu sva jela jedne porudžbine, nosi porudžbinu na sto"
+  -> correlation_id = oznaka porudžbine; konobar vodi listu jela koja još nisu stigla.
+ 
+- "Konobar prima gotova jela asinhrono, istovremeno sa primanjem novih porudžbina"
+  -> basic_consume na reply redu + conn.call_later za sledeću porudžbinu, sve u istoj petlji
+  start_consuming().
+ 
+- "na svakih 8 do 12 sekundi" -> conn.call_later(random.randint(8, 12), ...).
+  (Za uniformnu raspodelu tačnije je random.uniform(8, 12); randint daje samo cele sekunde.)
+ 
+- "Stolovi 1 i 2 su VIP ... jela za VIP stolove pripremaju se pre ostalih"
+  -> PRIORITETNI red (x-max-priority) + priority poruke za VIP stolove.
+  prefetch_count=1 je i ovde bitan: bez njega bi kuvar odmah pokupio više poruka redom kojim su
+  stigle, pa prioritet ne bi imao efekta.

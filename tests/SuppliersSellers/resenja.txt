@@ -1,11 +1,110 @@
-POINT TO POINT - Svaka pošiljka koju dobavljač šalje može da ide samo jednom prodavcu (Samim tim,
-    svaka pošiljka ide u jedan red)
-
-Fanout Exchange - Dobavljač šalje porudžbine na server, bira random artikl i nasumičnu
-    količinu, i šalje na red QUEUE, odakle prodavci uzimaju potrebni artikl iz istog reda
-
-MessageAck - Dobavljač šalje potvrdu prodavcu da je primio zahtev hitne porudžbine i da ju je poslao
-            Prodavac šalje da je primio dobar artikl
-
-MessageNack - Dobavljač šalje poruku da je hitna porudžbina odbijena, Prodavac šalje poruku da
-            porudžbina nije primljena
+1. EXCHANGE-I
+-------------
+ 
+| Exchange    | Tip              | Ko šalje / kako                     | Zašto baš taj tip                               |
+|-------------|------------------|-------------------------------------|-------------------------------------------------|
+| '' (podr.)  | default          | dobavljač -> 'deliveries';          | Pošiljka ide u jedan poznati red; prodavci ga   |
+|             |                  | prodavac -> 'orders';               | dele. Odgovor ide direktno u red iz reply_to.   |
+|             |                  | dobavljač -> reply_to red           |                                                 |
+| complaints  | fanout, durable  | NIKO direktno: to je                | Treba samo da prosledi SVAKU izbačenu poruku u  |
+|             |                  | x-dead-letter-exchange reda         | red reklamacija. Izbačena poruka zadržava       |
+|             |                  | 'deliveries'                        | routing key 'deliveries', a fanout ga ignoriše, |
+|             |                  |                                     | pa nije potrebno nikakvo vezivanje po ključu.   |
+ 
+Napomena: tačka-tačka ovde NE ide preko fanout exchange-a. Fanout služi isključivo kao dead-letter
+exchange za reklamacije.
+ 
+ 
+2. REDOVI
+---------
+ 
+| Red          | Deklaracija                                  | Vezivanje                 | Ko čita          | Varijanta reda          |
+|--------------|----------------------------------------------|---------------------------|------------------|-------------------------|
+| deliveries   | durable=True,                                | (podr. exchange)          | svi prodavci     | zajednički imenovani    |
+|              | x-dead-letter-exchange='complaints'          |                           |                  |                         |
+| complaints   | durable=True                                 | na fanout 'complaints'    | complaints.py    | privatni imenovani      |
+| orders       | durable=True                                 | (podr. exchange)          | dobavljač        | red za zahteve          |
+| (bez imena)  | queue='', exclusive=True                     | (podr. exchange)          | jedan prodavac   | privatni red za odgovor |
+ 
+Sva tri programa pozivaju isti connect(), pa svi deklarišu redove sa ISTIM argumentima. Ako se
+argumenti ikad promene (npr. doda/ukloni x-dead-letter-exchange), stari red mora da se obriše,
+inače broker vraća 406 PRECONDITION_FAILED (inequivalent arg).
+ 
+ 
+3. PORUKE
+---------
+ 
+| Poruka         | Sadržaj (Pydantic)                          | Svojstva                                              |
+|----------------|---------------------------------------------|-------------------------------------------------------|
+| Delivery       | article (pencil/notebook/book),             | delivery_mode=2 (trajna), content_type=json,          |
+|                | amount (Field(gt=0)), damaged (bool)        | mandatory=True (uz confirm_delivery)                  |
+| Order          | seller, article                             | reply_to = privatni red prodavca,                     |
+|                |                                             | correlation_id = uuid4, expiration='5000'             |
+| OrderResponse  | delivery (Optional[Delivery];               | correlation_id = isti kao u porudžbini                |
+|                | None = porudžbina odbijena)                 |                                                       |
+ 
+Oštećena pošiljka posle nack-a postaje IZBAČENA (dead-lettered) poruka: ide na 'complaints' sa
+originalnim telom i dodatnim zaglavljem x-death (razlog 'rejected').
+ 
+ 
+4. OBRASCI KOMUNIKACIJE
+-----------------------
+ 
+- Tačka-tačka: dobavljač -> 'deliveries' -> tačno jedan prodavac.
+- Dead-letter (izbačene poruke): 'deliveries' --nack(requeue=False)--> fanout 'complaints'
+  -> red 'complaints' -> complaints.py.
+- Zahtev/odgovor: prodavac -> 'orders' -> dobavljač -> reply_to red prodavca.
+ 
+ 
+5. PRIMANJE I POTVRDE
+---------------------
+ 
+| Program        | Primanje                                         | Potvrda                                         |
+|----------------|--------------------------------------------------|-------------------------------------------------|
+| seller.py      | asinhrono: basic_consume na 'deliveries';        | ručni ack posle dodavanja na stanje;            |
+|                | prodaja preko conn.call_later(4-8 s);            | nack(requeue=False) za oštećenu i nevalidnu     |
+|                | odgovor na hitnu porudžbinu SINHRONO             | pošiljku (-> reklamacije)                       |
+|                | (consume, inactivity_timeout=5)                  | auto_ack=True na reply redu                     |
+| supplier.py    | asinhrono: basic_consume na 'orders', callback-i | ručni ack posle slanja odgovora;                |
+|                | se izvršavaju tokom conn.sleep(15-30 s)          | confirm_delivery() za slanje pošiljki           |
+| complaints.py  | asinhrono                                        | ručni ack                                       |
+ 
+ 
+6. KAKO SE DOLAZI DO ZAKLJUČKA (rečenica iz teksta -> odluka)
+------------------------------------------------------------
+ 
+- "Pošiljke treba implementirati kao objekte koji se u porukama šalju u JSON formatu"
+  -> Pydantic model Delivery + model_dump_json / model_validate_json.
+ 
+- "Dobavljač smatra pošiljku poslatom tek kada server potvrdi da ju je primio"
+  -> POTVRDA SLANJA: channel.confirm_delivery().
+- "ako pošiljka nije stigla ni u jedan red, dobavljač to ispisuje"
+  -> mandatory=True; ako nema reda, basic_publish baca pika.exceptions.UnroutableError.
+ 
+- "Može postojati više prodavaca, a svaku pošiljku preuzima tačno jedan od njih"
+  -> TAČKA-TAČKA: jedan zajednički imenovani red 'deliveries'.
+ 
+- "pošiljke od dobavljača primaju asinhrono odmah po njihovom prispeću" + "na svakih 4 do 8
+  sekundi prodaju po jedan artikl"
+  -> basic_consume (asinhrono) + conn.call_later za prodaju, u istoj petlji start_consuming().
+ 
+- "Ako se prodavac ugasi pre nego što je obradio pošiljku, pošiljka ne sme da se izgubi"
+  -> ručna potvrda; basic_ack tek posle dodavanja na stanje; trajne poruke + durable red.
+ 
+- "Oštećenu pošiljku prodavac odbija" -> basic_nack(..., requeue=False).
+- "Odbijene pošiljke ne smeju da se izgube, već završavaju u redu za reklamacije"
+  -> x-dead-letter-exchange na redu 'deliveries' -> exchange 'complaints' -> red 'complaints'.
+  Za dead-letter exchange je najjednostavniji FANOUT (prosleđuje sve, ključ nije bitan).
+- "poseban program prima reklamacije i ispisuje ih" -> complaints.py čita red 'complaints'.
+ 
+- "šalje dobavljaču hitnu porudžbinu ... i čeka odgovor" + "Dobavljač unapred ne zna koji
+  prodavci postoje" + "prodavac mora da zna na koju porudžbinu se odgovor odnosi"
+  -> ZAHTEV/ODGOVOR: reply_to (privatni exclusive red) + correlation_id (uuid).
+- "čeka odgovor najviše 5 sekundi ... Ako odgovor ne stigne u roku, ispisuje da dobavljač ne
+  odgovara i nastavlja"
+  -> SINHRONO čekanje: channel.consume(reply_queue, inactivity_timeout=5); method == None = timeout.
+- "a porudžbina više ne važi" -> expiration='5000' na porudžbini: ako je dobavljač ne preuzme za
+  5 s, broker je briše iz reda 'orders'.
+- "Ako je prihvati, odgovor sadrži pošiljku od 5 komada ... a ako je odbije, odgovor to navodi"
+  -> OrderResponse(delivery=Delivery(...)) ili OrderResponse(delivery=None).
+ 

@@ -1,4 +1,125 @@
-TOPIC EXCHANGE - poprilično samoobjašnjivo zašto se za rad vesti koristi topic exchange, urednik objavi vest, pošalje se po temi i kome treba ta tema primi je
-
-MessageAck - isti princip kao do sad, šalju se kao potvrde primanja/slanja poruka
-MessageNack - isto ovo što napisah gore
+1. EXCHANGE-I
+-------------
+ 
+| Exchange   | Tip                  | Ko šalje                    | Zašto baš taj tip                                   |
+|------------|----------------------|-----------------------------|-----------------------------------------------------|
+| news       | topic, durable       | urednik (editor.py)         | Vest se rutira po kategoriji (routing key =         |
+|            |                      |                             | OBAVESTENJE/STANDARDNO/BITNO). Neki primaoci žele   |
+|            |                      |                             | samo jednu kategoriju, a neki sve -> šablon '#'.    |
+| '' (podr.) | default              | pregled arhive, arhiva      | Zahtev ide direktno u red 'archive-requests', a     |
+|            |                      |                             | odgovor direktno u red iz reply_to.                 |
+ 
+Zašto topic, a ne nešto drugo:
+- fanout ne može da filtrira po kategoriji (klijenti i oglasna tabla žele samo deo vesti);
+- direct bi radio, ali bi svaki red koji želi SVE vesti morao da ima 3 vezivanja (po jedno za
+  svaku kategoriju); sa topic exchange-om je dovoljno jedno vezivanje sa '#';
+- headers je nepotreban jer se rutira po samo jednom atributu (kategoriji).
+ 
+ 
+2. REDOVI
+---------
+ 
+| Red                  | Deklaracija                          | Vezivanje na "news"   | Ko čita          | Varijanta reda              |
+|----------------------|--------------------------------------|-----------------------|------------------|-----------------------------|
+| client-OBAVESTENJE,  | durable=True                         | routing_key = ta      | client.py (po    | privatni imenovani          |
+| client-STANDARDNO,   |                                      | kategorija            | jedan za svaku   |                             |
+| client-BITNO         |                                      |                       | kategoriju)      |                             |
+| (bez imena)          | queue='', exclusive=True             | '#'                   | reader.py        | privatni privremeni         |
+| portal               | durable=True                         | '#'                   | portal.py (više  | zajednički imenovani        |
+|                      |                                      |                       | instanci)        |                             |
+| table                | durable=True, x-max-length=5,        | 'OBAVESTENJE'         | table.py         | privatni imenovani +        |
+|                      | x-message-ttl=60000                  |                       |                  | ograničenja                 |
+| archive              | durable=True                         | '#'                   | archive.py       | privatni imenovani          |
+| tldr                 | durable=True                         | '#'                   | tldr.py          | privatni imenovani          |
+| archive-requests     | durable=True                         | (nema, podr. exch.)   | archive.py       | red za zahteve              |
+| (bez imena)          | queue='', exclusive=True             | (nema, podr. exch.)   | archive_review   | privatni red za odgovor     |
+ 
+Napomene:
+- U kodu se kategorije zovu ANNOUNECMENTS / STANDARD / IMPORTANT (umesto OBAVESTENJE / STANDARDNO /
+  BITNO), ali je logika ista.
+- Arhiva čuva poslednjih 10 vesti U MEMORIJI (deque(maxlen=10)), a ne preko x-max-length, jer mora
+  da ih ima pri ruci da bi odgovorila na zahtev. Red 'archive' samo garantuje da se ne izgube vesti
+  dok arhiva ne radi.
+ 
+ 
+3. PORUKE
+---------
+ 
+| Poruka            | Sadržaj (Pydantic)                   | Svojstva                                                 |
+|-------------------|--------------------------------------|----------------------------------------------------------|
+| News              | editor, category, title, time        | content_type='application/json', delivery_mode=2 (trajna)|
+|                   |                                      | routing_key = str(category)                              |
+| ArchiveRequests   | category (Optional; None = sve)      | reply_to = privatni red, correlation_id = uuid4,         |
+|                   |                                      | expiration = '5000' (zahtev ističe posle 5 s)            |
+| ArchiveResponses  | news: list[News]                     | correlation_id = isti kao u zahtevu                      |
+ 
+Sve poruke se šalju kao JSON (model_dump_json) i proveravaju na prijemu (model_validate_json).
+ 
+ 
+4. OBRASCI KOMUNIKACIJE
+-----------------------
+ 
+- Objavi/pretplati preko topic exchange-a: urednik -> news -> više redova (klijenti, čitaoci,
+  portal, tabla, arhiva, tldr). Svaki red dobija svoju kopiju vesti.
+- Tačka-tačka unutar zajedničkog reda 'portal': više instanci portala čita iz istog reda, pa svaku
+  vest prikazuje tačno jedna instanca.
+- Zahtev/odgovor: archive_review -> archive-requests -> archive -> reply_to red.
+ 
+ 
+5. PRIMANJE I POTVRDE
+---------------------
+ 
+| Program          | Primanje                                      | Potvrda                                       |
+|------------------|-----------------------------------------------|-----------------------------------------------|
+| client.py        | asinhrono (basic_consume + start_consuming)   | ručni ack; nack(requeue=False) za nevalidnu   |
+| reader.py        | asinhrono                                     | auto_ack=True (vesti dok je aktivan)          |
+| portal.py        | asinhrono, basic_qos(prefetch_count=1)        | ručni ack posle prikaza (3 s)                 |
+| table.py         | asinhrono                                     | ručni ack                                     |
+| archive.py       | asinhrono, dva basic_consume (vesti i zahtevi)| ručni ack                                     |
+| tldr.py          | SINHRONO: channel.consume(inactivity_timeout=3)| ručni ack; posle petlje channel.cancel()     |
+| archive_review   | SINHRONO: consume(auto_ack=True,              | auto_ack; proverava correlation_id            |
+|                  | inactivity_timeout=5)                         |                                               |
+| editor.py        | ne prima; conn.sleep(5) između vesti          | -                                             |
+ 
+ 
+6. KAKO SE DOLAZI DO ZAKLJUČKA (rečenica iz teksta -> odluka)
+------------------------------------------------------------
+ 
+- "objavljuju ih preko jednog exchange-a" + "vest pripada jednoj od tri kategorije"
+  + "klijentske aplikacije primaju samo vesti iz svoje kategorije" + "čitaoci primaju vesti iz svih
+  kategorija"
+  -> filtriranje po kategoriji, a neki primaoci hoće sve -> TOPIC exchange, routing key =
+  kategorija, vezivanje sa '#' za "sve".
+ 
+- "Čitaoci primaju ... samo one koje stignu dok su aktivni"
+  -> privatni PRIVREMENI red (queue='', exclusive=True). Kad se čitalac ugasi, red nestaje.
+ 
+- "Klijentske aplikacije dobijaju i vesti objavljene dok nisu bile aktivne"
+  -> IMENOVANI durable red po kategoriji; poruke čekaju u njemu.
+ 
+- "Portal ... više instanci ... svaku vest prikazuje tačno jedna instanca"
+  -> ZAJEDNIČKI imenovani red 'portal'; prefetch_count=1 da se opterećenje ravnomerno raspodeli
+  (prikaz traje 3 s).
+- "Vesti objavljene dok nijedna instanca portala nije aktivna prikazuju se kada se pokrene prva"
+  -> red je durable i imenovan, pa vesti čekaju.
+ 
+- "Oglasna tabla ... samo OBAVESTENJE" -> vezivanje samo na ključ te kategorije.
+- "... samo obaveštenja objavljena u poslednjih 60 sekundi" -> x-message-ttl = 60000.
+- "... najviše 5 najnovijih" -> x-max-length = 5 (kad se red prepuni, izbacuju se NAJSTARIJE).
+ 
+- "Arhiva prima sve vesti, uključujući i one objavljene dok nije bila aktivna"
+  -> durable imenovani red 'archive' vezan sa '#'.
+ 
+- "Poseban program šalje arhivi zahtev ... i ispisuje vesti iz odgovora"
+  + "Arhiva unapred ne zna ko će joj slati zahteve"
+  -> ZAHTEV/ODGOVOR: reply_to (privatni exclusive red) + correlation_id.
+- "Ako odgovor ne stigne za 5 sekundi, ispisuje da arhiva ne odgovara"
+  -> sinhrono čekanje: consume(..., inactivity_timeout=5); method == None znači timeout.
+  expiration='5000' dodatno briše zahtev ako arhiva ne radi.
+ 
+- "Program za dnevni sažetak ... preuzima sve vesti objavljene od svog prethodnog pokretanja"
+  -> durable imenovani red 'tldr' u kome se vesti skupljaju između pokretanja.
+- "... završava rad kada 3 sekunde ne stigne nijedna nova vest"
+  -> SINHRONO primanje: consume(inactivity_timeout=3), pa channel.cancel().
+ 
+- "Uredniku je za kreiranje vesti potrebno 5 sekundi" -> conn.sleep(5) (ne time.sleep).

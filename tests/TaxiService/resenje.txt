@@ -1,1 +1,105 @@
-FANOUT EXCHANGE - Svaki poziv mušterije se prenosi svim vozačima, svaki odgovor svakog vozača se prenosi svim mušterijama
+1. EXCHANGE-I
+-------------
+ 
+| Exchange    | Tip              | Ko šalje / kako                    | Zašto baš taj tip                                |
+|-------------|------------------|------------------------------------|--------------------------------------------------|
+| '' (podr.)  | default          | mušterija -> 'calls';              | Poziv ide u jedan poznati zajednički red;        |
+|             |                  | vozač / dispečer -> reply_to red   | odgovor direktno u red iz reply_to.              |
+| missed      | fanout, durable  | NIKO direktno: to je               | Samo prosleđuje svaki istekli poziv u red        |
+|             |                  | x-dead-letter-exchange reda 'calls'| 'missed'. Routing key istekle poruke ('calls')   |
+|             |                  |                                    | se kod fanout-a ignoriše.                        |
+ 
+ 
+2. REDOVI
+---------
+ 
+| Red          | Deklaracija                                  | Vezivanje              | Ko čita       | Varijanta reda          |
+|--------------|----------------------------------------------|------------------------|---------------|-------------------------|
+| calls        | durable=True, x-message-ttl=20000,           | (podr. exchange)       | svi vozači    | zajednički imenovani    |
+|              | x-dead-letter-exchange='missed'              |                        |               |                         |
+| missed       | durable=True                                 | na fanout 'missed'     | dispečer      | privatni imenovani      |
+| (bez imena)  | queue='', exclusive=True                     | (podr. exchange)       | jedna mušterija | privatni red za odgovor |
+ 
+Bitno: red 'calls' deklarišu SAMO vozač i dispečer (connect()). Mušterija namerno koristi samo
+new_connection() i NE deklariše red. Tako, ako služba još nije pokrenuta, red ne postoji i poziv
+ne može da se isporuči.
+ 
+ 
+3. PORUKE
+---------
+ 
+| Poruka    | Sadržaj (Pydantic)                     | Svojstva                                                  |
+|-----------|----------------------------------------|-----------------------------------------------------------|
+| Call      | customer, adress                       | delivery_mode=2 (trajna), content_type=json,              |
+|           |                                        | reply_to = privatni red mušterije, correlation_id = uuid4,|
+|           |                                        | mandatory=True (uz confirm_delivery)                      |
+| Response  | driver (Optional), minutes (Optional)  | correlation_id = isti kao u pozivu.                       |
+|           | (oba None = nema slobodnih vozača)     | Šalje ga vozač (ime + minuti) ili dispečer (prazan).      |
+ 
+Istekli poziv postaje IZBAČENA (dead-lettered) poruka sa razlogom 'expired' i zadržava svoja
+svojstva (reply_to, correlation_id), pa dispečer zna kome da odgovori.
+ 
+ 
+4. OBRASCI KOMUNIKACIJE
+-----------------------
+ 
+- Tačka-tačka: mušterija -> 'calls' -> tačno jedan vozač.
+- Dead-letter: poziv stariji od 20 s -> fanout 'missed' -> red 'missed' -> dispečer.
+- Zahtev/odgovor: Call nosi reply_to + correlation_id; vozač ili dispečer odgovara sa Response.
+ 
+ 
+5. PRIMANJE I POTVRDE
+---------------------
+ 
+| Program        | Primanje                                           | Potvrda                                      |
+|----------------|----------------------------------------------------|----------------------------------------------|
+| driver.py      | SINHRONO: channel.consume('calls',                 | ručni ack TEK POSLE slanja odgovora          |
+|                | inactivity_timeout=10), uzme jedan poziv pa        | mušteriji; nack(requeue=False) za nevalidan  |
+|                | channel.cancel(); basic_qos(prefetch_count=1);     | poziv                                        |
+|                | dok vozi: conn.sleep(...) bez consumer-a           |                                              |
+| dispatcher.py  | asinhrono (basic_consume na 'missed')              | ručni ack posle slanja odgovora              |
+| customer.py    | SINHRONO: consume(reply_queue, auto_ack=True,      | auto_ack; proverava correlation_id;          |
+|                | inactivity_timeout=30)                             | confirm_delivery() za slanje poziva          |
+ 
+ 
+6. KAKO SE DOLAZI DO ZAKLJUČKA (rečenica iz teksta -> odluka)
+------------------------------------------------------------
+ 
+- "šalje poziv, unutar koga se nalazi objekat sa imenom mušterije i adresom"
+  -> Pydantic model Call(customer, adress), poslat kao JSON.
+ 
+- "Mušterija pri slanju mora da zna da li je poziv stigao u službu: ako red za pozive ne postoji
+  ... ispisuje to i završava rad"
+  -> confirm_delivery() + mandatory=True -> UnroutableError ako red ne postoji. Zato mušterija
+  NE SME sama da deklariše red 'calls'.
+ 
+- "Pozivi se smeštaju u jedan zajednički red ... svaki poziv preuzima tačno jedan vozač"
+  -> TAČKA-TAČKA preko podrazumevanog exchange-a u zajednički imenovani red 'calls'.
+ 
+- "Slobodan vozač sinhrono čeka sledeći poziv"
+  -> SINHRONO primanje: channel.consume(..., inactivity_timeout=...), a ne basic_consume.
+ 
+- "Dok vozi, vozač ne preuzima nove pozive i oni čekaju u redu za druge vozače"
+  -> prefetch_count=1 + channel.cancel() posle preuzetog poziva. Vozač nema aktivan consumer dok
+  vozi, pa mu broker ne šalje nove pozive.
+ 
+- "javlja mušteriji svoje ime i za koliko minuta stiže" + "Vozači i dispečer unapred ne znaju
+  koje mušterije postoje"
+  -> ZAHTEV/ODGOVOR: reply_to (privatni exclusive red mušterije) + correlation_id.
+ 
+- "Ako se vozač ugasi pre nego što je mušteriji javio da dolazi, poziv ne sme da se izgubi"
+  -> ručna potvrda; basic_ack tek POSLE basic_publish odgovora. Ako vozač pukne ranije, poziv se
+  vraća u red 'calls'.
+ 
+- "Poziv koji nijedan vozač ne preuzme u roku od 20 sekundi uklanja se iz reda i prosleđuje
+  dispečeru"
+  -> x-message-ttl = 20000 na redu 'calls' + x-dead-letter-exchange = 'missed'.
+  (TTL važi dok poruka čeka u redu; kad je vozač preuzme, više ne može da istekne.)
+- "dispečer mušteriji javlja da trenutno nema slobodnih vozača"
+  -> dispečer čita red 'missed' i šalje prazan Response na properties.reply_to istekle poruke.
+ 
+- "čeka odgovor najviše 30 sekundi"
+  -> consume(..., inactivity_timeout=CALL_DEADLINE + 10) = 30 s. Ovo je duže od 20 s TTL-a, pa
+  mušterija stigne da dobije i odgovor dispečera.
+ 
+- "vozi između 10 i 20 sekundi" -> conn.sleep(random.uniform(10, 20)).

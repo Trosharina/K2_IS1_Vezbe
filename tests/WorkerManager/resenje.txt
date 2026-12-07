@@ -1,6 +1,126 @@
-Header Exchange - Svaki radnik treba primiti zadatak namenjen za njega, njegov red ce se vezati za razmenu samo ako je u razmeni poslata poruka za radnike
-
-Fanout Exchange - Svaki radnik salje svim radnicima i menadzeru resenje zadatka, preko toga menadzer zna da njemu moze da da novi zadatak ili da na njega prebaci zadatak koji neki radnik nije izvrsio
-
-MessageAck - Menadzer potvrdjuje da je dobio resenja, radnici da su primili zadatke
-MessageNack - Nevazeci json dumpovi
+1. EXCHANGE-I
+-------------
+ 
+| Exchange    | Tip               | Ko šalje / kako                        | Zašto baš taj tip                             |
+|-------------|-------------------|----------------------------------------|-----------------------------------------------|
+| questions   | headers, durable  | menadžer (send_question)               | "Svaka poruka sadrži identifikator radnika":  |
+|             |                   |                                        | rutira se po ZAGLAVLJU poruke. Zadatak je     |
+|             |                   |                                        | namenjen ILI radniku ILI specijalisti, što    |
+|             |                   |                                        | se lepo izražava sa x-match: any.             |
+| returns     | fanout, durable   | NIKO direktno: x-dead-letter-exchange  | Samo prosleđuje sve istekle zadatke u red     |
+|             |                   | redova radnika                         | 'returns'; ključ nije bitan.                  |
+| '' (podr.)  | default           | radnik -> 'answers' i 'impossible'     | Rešenje / nerešiv zadatak ide u jedan poznati |
+|             |                   |                                        | zajednički red.                               |
+ 
+Zašto headers: identifikator radnika i operacija za specijalistu su dva nezavisna atributa, a
+red treba da primi poruku ako se poklopi bilo koji od njih. Moglo bi i sa direct exchange-om i
+ključevima kao 'worker.1' / 'specialist.*' (više vezivanja po redu), ali tekst kaže da poruka
+SADRŽI identifikator, pa je headers prirodan izbor.
+ 
+ 
+2. REDOVI
+---------
+ 
+| Red          | Deklaracija                                        | Vezivanje                               | Ko čita    |
+|--------------|----------------------------------------------------|-----------------------------------------|------------|
+| worker - 1,  | durable=True,                                      | na 'questions':                         | taj radnik |
+| worker - 2,  | x-max-priority=9 (hitni zadaci),                   | {'x-match': 'all', 'worker': N}         |            |
+| worker - 3   | x-message-ttl=120000 (rok 2 min),                  | + za specijalistu:                      |            |
+|              | x-dead-letter-exchange='returns'                   | {'x-match': 'any', 'worker': N,         |            |
+|              |                                                    |  'specialist': '<operacija>'}           |            |
+| answers      | durable=True                                       | (podr. exchange)                        | menadžer   |
+| returns      | durable=True                                       | na fanout 'returns'                     | menadžer   |
+| impossible   | durable=True                                       | (podr. exchange)                        | menadžer   |
+ 
+- Redove radnika deklariše MENADŽER na startu (za sva tri poznata radnika), pa postoje i dok
+  radnici nisu pokrenuti.
+- specialist_binding(): za operaciju koja je specijalnost radnika DODAJE vezivanje, a za sve
+  ostale ga UKLANJA (queue_unbind sa istim arguments). Ako se radnik pokrene sa drugom
+  specijalnošću ili bez nje, staro vezivanje nestaje.
+- Vezivanja sa x-match: any sadrže i 'worker': N, što je duplikat osnovnog vezivanja; ne smeta,
+  jer poruka u isti red ulazi samo jednom.
+ 
+ 
+3. PORUKE
+---------
+ 
+| Poruka    | Sadržaj (Pydantic)                    | Svojstva                                                     |
+|-----------|---------------------------------------|--------------------------------------------------------------|
+| Question  | id, worker (Optional[int]),           | headers = {'worker': N} ILI {'specialist': '<op>'},          |
+|           | operation (+ - * /), a, b             | priority = 9 za MNOŽENJE, inače 0, delivery_mode=2,          |
+|           |                                       | content_type=json, mandatory=True (uz confirm_delivery)      |
+| Answer    | question, result, worker              | delivery_mode=2, content_type=json                           |
+ 
+Vrednost zaglavlja 'worker' je int i u vezivanju i u poruci. Kod headers exchange-a je tip
+bitan: 1 i '1' se ne poklapaju.
+ 
+ 
+4. OBRASCI KOMUNIKACIJE
+-----------------------
+ 
+- Rutiranje po zaglavljima: menadžer -> questions -> red jednog radnika (ili specijaliste).
+- Tačka-tačka: radnici -> 'answers' -> menadžer; radnik -> 'impossible' -> menadžer.
+- Dead-letter: zadatak koji niko ne preuzme za 2 min -> fanout 'returns' -> red 'returns'
+  -> menadžer ga dodeljuje drugom radniku.
+ 
+ 
+5. PRIMANJE I POTVRDE
+---------------------
+ 
+| Program     | Primanje                                            | Potvrda                                        |
+|-------------|-----------------------------------------------------|------------------------------------------------|
+| worker.py   | asinhrono (basic_consume + start_consuming),        | ručni ack TEK POSLE slanja rešenja (ili        |
+|             | basic_qos(prefetch_count=1)                         | prosleđivanja u 'impossible');                 |
+|             |                                                     | nack(requeue=False) za nevalidnu poruku        |
+| manager.py  | asinhrono na 3 reda (answers, returns, impossible); | ručni ack; confirm_delivery() za slanje        |
+|             | callback-i se izvršavaju tokom conn.sleep(5-10 s)   | zadataka                                       |
+|             | u petlji koja pravi zadatke                         |                                                |
+ 
+ 
+6. KAKO SE DOLAZI DO ZAKLJUČKA (rečenica iz teksta -> odluka)
+------------------------------------------------------------
+ 
+- "Zadatak je predstavljen objektom koji se u poruci šalje u JSON formatu"
+  -> Pydantic model Question.
+ 
+- "Zadaci se šalju radnicima preko jednog exchange-a i svaka poruka sadrži identifikator radnika
+  kome je namenjena, a radnik dobija samo zadatke namenjene njemu"
+  -> HEADERS exchange; zaglavlje 'worker' i vezivanje {'x-match': 'all', 'worker': N}.
+ 
+- "Radnik se pri pokretanju može prijaviti i kao specijalista za jednu operaciju ... takav zadatak
+  prima samo specijalista"
+  -> dodatno vezivanje {'x-match': 'any', 'worker': N, 'specialist': op}; poruka za specijalistu
+  nosi samo zaglavlje 'specialist'.
+ 
+- "Ako specijalista za tu operaciju ne postoji, menadžer to saznaje pri slanju"
+  -> confirm_delivery() + mandatory=True; ako nijedno vezivanje ne odgovara, basic_publish baca
+  UnroutableError i menadžer bira nasumičnog radnika.
+ 
+- "šalju rešenja u jedan zajednički red ... Rešenja preuzima menadžer"
+  -> red 'answers' preko podrazumevanog exchange-a.
+- "Menadžer šalje zadatke i prima rešenja uporedo"
+  -> basic_consume + conn.sleep() u petlji za slanje (conn.sleep obrađuje pristigle poruke).
+ 
+- "Radnici mogu biti neko vreme neaktivni ... mogu raditi zadatke koji su pristigli dok su bili
+  neaktivni"
+  -> IMENOVAN durable red po radniku koji menadžer deklariše unapred; trajne poruke.
+ 
+- "Množenje je hitan zadatak ... radnik prvo radi hitne zadatke"
+  -> PRIORITETNI red (x-max-priority) + priority=9 za množenje; prefetch_count=1 da bi
+  prioritet imao efekta (inače radnik unapred pokupi poruke redom kojim su stigle).
+ 
+- "Zadatak koji je radnik započeo, a nije završio jer se ugasio, ne sme da se izgubi"
+  -> ručna potvrda; basic_ack tek posle slanja rešenja.
+ 
+- "Svaki zadatak mora biti preuzet u roku od 2 minuta od slanja"
+  -> x-message-ttl = 120000 na redu radnika (rok važi dok poruka čeka u redu).
+ 
+- "I istekli i odbijeni zadaci vraćaju se menadžeru, koji razlikuje zašto se zadatak vratio"
+  -> istekli: x-dead-letter-exchange='returns' -> red 'returns';
+     odbijeni (deljenje nulom): radnik ga šalje u poseban red 'impossible' i potvrdi original.
+  Menadžer razlikuje razlog po tome iz KOG REDA je poruka stigla.
+  Alternativa: radnik pozove basic_nack(requeue=False), pa i odbijeni zadatak ode na 'returns';
+  razlog se onda čita iz zaglavlja x-death (reason = 'expired' ili 'rejected').
+- "zadatak kome je istekao rok dodeljuje drugom nasumično izabranom radniku, a odbijeni zadatak
+  ispisuje kao nerešiv"
+  -> on_timeout šalje zadatak ponovo (drugi radnik), on_impossible samo ispisuje.
