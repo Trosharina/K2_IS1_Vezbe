@@ -1,0 +1,4 @@
+TOPIC EXCHANGE - poprilično samoobjašnjivo zašto se za rad vesti koristi topic exchange, urednik objavi vest, pošalje se po temi i kome treba ta tema primi je
+
+MessageAck - isti princip kao do sad, šalju se kao potvrde primanja/slanja poruka
+MessageNack - isto ovo što napisah gore
