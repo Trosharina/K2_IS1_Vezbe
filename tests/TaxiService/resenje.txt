@@ -1,0 +1,1 @@
+FANOUT EXCHANGE - Svaki poziv mušterije se prenosi svim vozačima, svaki odgovor svakog vozača se prenosi svim mušterijama
